@@ -27,13 +27,18 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+# Any code or documentation derived from this source or its documentation,
+# including ports, translations, and reimplementations, whether produced by
+# humans or AI, MUST retain the above copyright notice and the license text.
+
 """Unittests for the obffile package.
 
-:Version: 2026.10.20
+::Version: 2026.12.12
 
 """
 
-import contextlib
+from __future__ import annotations
+
 import glob
 import io
 import itertools
@@ -41,6 +46,7 @@ import os
 import pathlib
 import sys
 import sysconfig
+from typing import Any, Literal
 
 import numpy
 import pytest
@@ -66,392 +72,23 @@ from obffile import (
     __version__,
     imread,
 )
-from obffile.obffile import BinaryFile
 
 HERE = pathlib.Path(os.path.dirname(__file__))
 DATA = HERE / 'data'
 
 
 @pytest.mark.skipif(__doc__ is None, reason='__doc__ is None')
-def test_version():
+def test_version() -> None:
     """Assert obffile versions match docstrings."""
     ver = ':Version: ' + __version__
     assert ver in __doc__
     assert ver in obffile.__doc__
 
 
-class TestBinaryFile:
-    """Test BinaryFile with different file-like inputs."""
-
-    def setup_method(self):
-        self.filename = os.path.normpath(DATA / 'binary.bin')
-        if not os.path.exists(self.filename):
-            pytest.skip(f'{self.filename!r} not found')
-
-    def validate(
-        self,
-        fh: BinaryFile,
-        filepath: str | None = None,
-        filename: str | None = None,
-        dirname: str | None = None,
-        name: str | None = None,
-        *,
-        closed: bool = True,
-    ) -> None:
-        """Assert BinaryFile attributes."""
-        if filepath is None:
-            filepath = self.filename
-        if filename is None:
-            filename = os.path.basename(self.filename)
-        if dirname is None:
-            dirname = os.path.dirname(self.filename)
-        if name is None:
-            name = fh.filename
-
-        attrs = fh.attrs
-        assert attrs['name'] == name
-        assert attrs['filepath'] == filepath
-
-        assert fh.filepath == filepath
-        assert fh.filename == filename
-        assert fh.dirname == dirname
-        assert fh.name == name
-        assert fh.closed is False
-        assert fh.filesize == 256
-        assert len(fh.filehandle.read()) == 256
-        fh.filehandle.seek(10)
-        assert fh.filehandle.tell() == 10
-        assert fh.filehandle.read(1) == b'\n'
-        fh.close()
-        # underlying filehandle may still be be open if
-        # BinaryFile was given an open filehandle
-        assert fh._fh.closed is closed
-        # BinaryFile always reports itself as closed after close() is called
-        assert fh.closed
-
-    def test_str(self):
-        """Test BinaryFile with str path."""
-        file = self.filename
-        with BinaryFile(file) as fh:
-            self.validate(fh, closed=True)
-
-    def test_pathlib(self):
-        """Test BinaryFile with pathlib.Path."""
-        file = pathlib.Path(self.filename)
-        with BinaryFile(file) as fh:
-            self.validate(fh, closed=True)
-
-    def test_open_file(self):
-        """Test BinaryFile with open binary file."""
-        with open(self.filename, 'rb') as fh, BinaryFile(fh) as bf:
-            self.validate(bf, closed=False)
-
-    def test_bytesio(self):
-        """Test BinaryFile with BytesIO."""
-        with open(self.filename, 'rb') as fh:
-            file = io.BytesIO(fh.read())
-        with BinaryFile(file) as fh:
-            self.validate(
-                fh,
-                filepath='',
-                filename='',
-                dirname='',
-                name='BytesIO',
-                closed=False,
-            )
-
-    @pytest.mark.skipif(fsspec is None, reason='fsspec not installed')
-    def test_fsspec_openfile(self):
-        """Test BinaryFile with fsspec OpenFile."""
-        file = fsspec.open(self.filename)
-        with BinaryFile(file) as fh:
-            self.validate(fh, closed=True)
-
-    @pytest.mark.skipif(fsspec is None, reason='fsspec not installed')
-    def test_fsspec_localfileopener(self):
-        """Test BinaryFile with fsspec LocalFileOpener."""
-        with fsspec.open(self.filename) as file, BinaryFile(file) as fh:
-            self.validate(fh, closed=False)
-
-    def test_text_file_fails(self):
-        """Test BinaryFile with open text file fails."""
-        with open(self.filename) as fh:  # noqa: SIM117
-            with pytest.raises(TypeError):
-                BinaryFile(fh)
-
-    def test_file_extension_fails(self):
-        """Test BinaryFile with wrong file extension fails."""
-
-        class TestFile(BinaryFile):
-            _ext = {'.test'}  # noqa: RUF012
-
-        with pytest.raises(ValueError):
-            TestFile(self.filename)
-
-    def test_file_not_seekable(self):
-        """Test BinaryFile with non-seekable file fails."""
-
-        class File:
-            # mock file object without tell methods
-            def seek(self):
-                pass
-
-        with pytest.raises(ValueError):
-            BinaryFile(File())
-
-    def test_openfile_not_seekable(self):
-        """Test BinaryFile with non-seekable file fails."""
-
-        class File:
-            # mock fsspec OpenFile without seek/tell methods
-            @staticmethod
-            def open(*args, **kwargs):
-                del args, kwargs
-                return File()
-
-        with pytest.raises(ValueError):
-            BinaryFile(File())
-
-    def test_invalid_object(self):
-        """Test BinaryFile with invalid file object fails."""
-
-        class File:
-            # mock non-file object
-            pass
-
-        with pytest.raises(TypeError):
-            BinaryFile(File())
-
-    def test_invalid_mode(self):
-        """Test BinaryFile with invalid mode fails."""
-        with pytest.raises(ValueError):
-            BinaryFile(self.filename, mode='ab')
-
-    def test_memmap_disabled(self):
-        """Test memmap=False (default) does not memory-map file."""
-        with BinaryFile(self.filename) as fh:
-            assert fh._mm is None
-        with BinaryFile(self.filename, memmap=False) as fh:
-            assert fh._mm is None
-
-    def test_memmap_bytesio_ignored(self):
-        """Test memmap=True is silently ignored for BytesIO."""
-        with open(self.filename, 'rb') as f:
-            data = f.read()
-        with BinaryFile(io.BytesIO(data), memmap=True) as fh:
-            assert fh._mm is None
-            assert bytes(fh._read_at(0, 4)) == b'\x00\x01\x02\x03'
-
-    def test_memmap_mmap_object(self):
-        """Test BinaryFile accepts an existing mmap.mmap as file handle."""
-        import mmap as mmap_module
-
-        with open(self.filename, 'rb') as f:
-            mm = mmap_module.mmap(
-                f.fileno(), 0, access=mmap_module.ACCESS_READ
-            )
-        arr = None
-        try:
-            with BinaryFile(mm, memmap=True) as fh:
-                assert fh._mm is mm
-                assert fh._mv is not None
-                assert fh.memmapped
-                assert fh.filesize == 256
-                assert bytes(fh._read_at(0, 4)) == b'\x00\x01\x02\x03'
-                arr = fh._read_array(10, 3, numpy.uint8)
-                assert numpy.array_equal(arr, [10, 11, 12])
-        finally:
-            del arr  # release mmap-backed array before closing mmap
-            mm.close()
-
-    @pytest.mark.parametrize('memmap', [False, True])
-    def test_read_at(self, memmap):
-        """Test _read_at returns bytes or memoryview at offset."""
-        with BinaryFile(self.filename, memmap=memmap) as fh:
-            data = fh._read_at(0, 4)
-            assert isinstance(data, memoryview if memmap else bytes)
-            assert bytes(data) == b'\x00\x01\x02\x03'
-            data = fh._read_at(10, 3)
-            assert bytes(data) == b'\x0a\x0b\x0c'
-
-    @pytest.mark.parametrize('memmap', [False, True])
-    def test_read_into(self, memmap):
-        """Test _read_into reads bytes at offset into existing uint8 buffer."""
-        with BinaryFile(self.filename, memmap=memmap) as fh:
-            buf = numpy.empty(4, numpy.uint8)
-            n = fh._read_into(0, buf)
-            assert n == 4
-            assert numpy.array_equal(buf, [0, 1, 2, 3])
-
-            buf = numpy.empty(3, numpy.uint8)
-            n = fh._read_into(10, buf)
-            assert n == 3
-            assert numpy.array_equal(buf, [10, 11, 12])
-
-            # read past end of file returns only available bytes
-            buf = numpy.empty(8, numpy.uint8)
-            n = fh._read_into(252, buf)
-            assert n == 4
-            assert numpy.array_equal(buf[:4], [252, 253, 254, 255])
-
-    @pytest.mark.parametrize('memmap', [False, True])
-    def test_read_array(self, memmap):
-        """Test _read_array returns array at offset; dtype, count=-1, copy."""
-        dtype = numpy.dtype('uint8')
-        with BinaryFile(self.filename, memmap=memmap) as fh:
-            arr = fh._read_array(0, 4, dtype)
-            assert arr.dtype == dtype
-            assert numpy.array_equal(arr, [0, 1, 2, 3])
-            arr = fh._read_array(10, 3, dtype)
-            assert numpy.array_equal(arr, [10, 11, 12])
-            if memmap:
-                assert not arr.flags.writeable
-                arr_copy = fh._read_array(0, 4, dtype, copy=True)
-                assert arr_copy.flags.writeable
-                arr_copy[0] = 99  # must not raise
-            else:
-                # multi-byte dtype: binary.bin bytes as uint16 LE pairs
-                arr16 = fh._read_array(0, 4, numpy.dtype('<u2'))
-                assert numpy.array_equal(
-                    arr16, [0x0100, 0x0302, 0x0504, 0x0706]
-                )
-            # count=-1 reads to end of file
-            arr_end = fh._read_array(252, -1, dtype)
-            assert numpy.array_equal(arr_end, [252, 253, 254, 255])
-
-    def test_read_array_writable_memmap(self, tmp_path):
-        """Test  writable=False makes mmap RO; writable=True keeps it RW."""
-        tmpfile = tmp_path / 'test.bin'
-        with open(self.filename, 'rb') as src:
-            tmpfile.write_bytes(src.read())
-        dtype = numpy.dtype('uint8')
-        with BinaryFile(tmpfile, mode='r+', memmap=True) as fh:
-            arr_ro = fh._read_array(0, 4, dtype)
-            assert not arr_ro.flags.writeable
-            arr_rw = fh._read_array(0, 4, dtype, writable=True)
-            assert arr_rw.flags.writeable
-
-    def test_read_array_truncate(self, caplog):
-        """Test truncate=False raises; True returns partial; None logs."""
-        import logging
-
-        with (
-            BinaryFile(io.BytesIO(bytes(range(5)))) as fh,
-            pytest.raises(ValueError, match='expected 10 items, got 5'),
-        ):
-            fh._read_array(0, 10, numpy.uint8, truncate=False)
-        with BinaryFile(io.BytesIO(bytes(range(5)))) as fh:
-            arr = fh._read_array(0, 10, numpy.uint8, truncate=True)
-            assert len(arr) == 5
-            assert numpy.array_equal(arr, [0, 1, 2, 3, 4])
-        logger = BinaryFile.__module__.split('.')[0]
-        with (
-            BinaryFile(io.BytesIO(bytes(range(5)))) as fh,
-            caplog.at_level(logging.ERROR, logger=logger),
-        ):
-            arr = fh._read_array(0, 10, numpy.uint8, truncate=None)
-        assert len(arr) == 5
-        assert 'expected 10 items, got 5' in caplog.text
-
-    def test_read_array_mmap_alignment(self, tmp_path):
-        """Test mmap path truncates partial element to full boundary."""
-        # 7 bytes; requesting 4 uint16 (8 bytes); 3 complete elements fit
-        tmpfile = tmp_path / 'align.bin'
-        tmpfile.write_bytes(b'\x01\x00\x02\x00\x03\x00\xff')
-        dtype = numpy.dtype('<u2')
-        with BinaryFile(tmpfile, memmap=True) as fh:
-            arr = fh._read_array(0, 4, dtype, truncate=True)
-            assert len(arr) == 3
-            assert numpy.array_equal(arr, [1, 2, 3])
-            # truncate=False must raise even on mmap path
-            with pytest.raises(ValueError, match='expected 4 items, got 3'):
-                fh._read_array(0, 4, dtype, truncate=False)
-
-    def test_read_array_invalid_offset(self):
-        """Test _read_array raises ValueError for negative offset."""
-        with BinaryFile(io.BytesIO(bytes(range(8)))) as fh:  # noqa: SIM117
-            with pytest.raises(ValueError, match='offset'):
-                fh._read_array(-1, 4, numpy.uint8)
-
-    def test_read_array_invalid_count(self):
-        """Test _read_array raises ValueError for count < -1."""
-        with BinaryFile(io.BytesIO(bytes(range(8)))) as fh:  # noqa: SIM117
-            with pytest.raises(ValueError, match='count'):
-                fh._read_array(0, -2, numpy.uint8)
-
-    def test_write_at(self):
-        """Test _write_at writes bytes to file at given offset."""
-        with open(self.filename, 'rb') as fh:
-            data = fh.read()
-        file = io.BytesIO(data)
-        with BinaryFile(file, mode='r+') as fh:
-            fh._write_at(5, b'\xaa\xbb\xcc')
-            assert bytes(fh._read_at(4, 5)) == b'\x04\xaa\xbb\xcc\x08'
-        # verify persistence after close
-        assert file.getvalue()[5:8] == b'\xaa\xbb\xcc'
-
-    def test_write_at_memmap(self, tmp_path):
-        """Test _write_at writes via mmap; mode='r+' creates writable mmap."""
-        tmpfile = tmp_path / 'test.bin'
-        tmpfile.write_bytes(pathlib.Path(self.filename).read_bytes())
-        with BinaryFile(tmpfile, mode='r+', memmap=True) as fh:
-            assert fh._mm is not None
-            assert fh.writable
-            assert bytes(fh._read_at(0, 4)) == b'\x00\x01\x02\x03'
-            fh._write_at(5, b'\xaa\xbb\xcc')
-        with BinaryFile(tmpfile) as fh:
-            assert bytes(fh._read_at(5, 3)) == b'\xaa\xbb\xcc'
-
-    def test_memmapped(self):
-        """Test memmapped property reflects memory-map state."""
-        with BinaryFile(self.filename) as fh:
-            assert not fh.memmapped
-        with BinaryFile(self.filename, memmap=True) as fh:
-            assert fh.memmapped
-
-    def test_writable(self, tmp_path):
-        """Test writable property reflects file open mode."""
-        tmpfile = tmp_path / 'test.bin'
-        tmpfile.write_bytes(b'\x00' * 4)
-        with BinaryFile(tmpfile) as fh:
-            assert not fh.writable
-        with BinaryFile(tmpfile, mode='r+') as fh:
-            assert fh.writable
-
-    def test_name_setter(self):
-        """Test name setter updates display name and attrs."""
-        with BinaryFile(self.filename) as fh:
-            fh.name = 'custom'
-            assert fh.name == 'custom'
-            assert fh.attrs['name'] == 'custom'
-
-    def test_set_lock(self):
-        """Test set_lock enables and disables RLock; no-op when mmap active."""
-        import threading
-
-        with BinaryFile(self.filename) as fh:
-            assert isinstance(fh.lock, contextlib.nullcontext)
-            fh.set_lock(True)
-            assert isinstance(fh.lock, type(threading.RLock()))
-            fh.set_lock(False)
-            assert isinstance(fh.lock, contextlib.nullcontext)
-        with BinaryFile(self.filename, memmap=True) as fh:
-            lock_before = fh.lock
-            fh.set_lock(True)
-            assert fh.lock is lock_before
-
-    def test_repr(self):
-        """Test __repr__ includes class name and file name."""
-        with BinaryFile(self.filename) as fh:
-            r = repr(fh)
-            assert r.startswith('<BinaryFile ')
-            assert 'binary.bin' in r
-
-
 class TestObfFile:
     """Test ObfFile with different file-like inputs."""
 
-    def setup_method(self):
+    def setup_method(self) -> None:
         self.fname = os.path.normpath(DATA / 'Test.obf')
         if not os.path.exists(self.fname):
             pytest.skip(f'{self.fname!r} not found')
@@ -464,24 +101,24 @@ class TestObfFile:
         assert repr(obf).startswith('<ObfFile ')
         assert len(obf.stacks) == 7
 
-    def test_str(self):
+    def test_str(self) -> None:
         """Test ObfFile with str path."""
         file = self.fname
         with ObfFile(file) as obf:
             self.validate(obf)
 
-    def test_pathlib(self):
+    def test_pathlib(self) -> None:
         """Test ObfFile with pathlib.Path."""
         file = pathlib.Path(self.fname)
         with ObfFile(file) as obf:
             self.validate(obf)
 
-    def test_open_file(self):
+    def test_open_file(self) -> None:
         """Test ObfFile with open binary file."""
         with open(self.fname, 'rb') as fh, ObfFile(fh) as obf:
             self.validate(obf)
 
-    def test_bytesio(self):
+    def test_bytesio(self) -> None:
         """Test ObfFile with BytesIO."""
         with open(self.fname, 'rb') as fh:
             file = io.BytesIO(fh.read())
@@ -489,28 +126,36 @@ class TestObfFile:
             self.validate(obf, name='BytesIO')
 
     @pytest.mark.skipif(fsspec is None, reason='fsspec not installed')
-    def test_fsspec_openfile(self):
+    def test_fsspec_openfile(self) -> None:
         """Test ObfFile with fsspec OpenFile."""
         file = fsspec.open(self.fname)
         with ObfFile(file) as obf:
             self.validate(obf)
 
     @pytest.mark.skipif(fsspec is None, reason='fsspec not installed')
-    def test_fsspec_localfileopener(self):
+    def test_fsspec_localfileopener(self) -> None:
         """Test ObfFile with fsspec LocalFileOpener."""
         with fsspec.open(self.fname) as file, ObfFile(file) as obf:
             self.validate(obf)
 
 
-def test_not_obf():
+def test_not_obf() -> None:
     """Test open non-OBF file raises exceptions."""
     with pytest.raises(ObfFileError):
         imread(DATA / 'empty.bin')
     with pytest.raises(TypeError):
-        imread(TypeError)
+        imread(TypeError)  # type: ignore[call-overload]
 
 
-def test_corrupted():
+@pytest.mark.parametrize('magic', [b'CDataStack', b'CProperty'])
+def test_lavision_msr(magic: bytes) -> None:
+    """Test LaVision BioTec Imspector MSR files raise ObfFileError."""
+    buf = b'\xff\xfe\x00' + magic + b'\x00' * 64
+    with pytest.raises(ObfFileError, match='LaVision'):
+        ObfFile(io.BytesIO(buf))
+
+
+def test_corrupted() -> None:
     """Test corrupted OBF files raise ObfFileError."""
     with open(DATA / 'Test.obf', 'rb') as fh:
         data = fh.read()
@@ -531,10 +176,47 @@ def test_corrupted():
             _ = obf.stacks
 
 
+def test_incomplete_samples_warning(caplog: pytest.LogCaptureFixture) -> None:
+    """Test warning when footer reports incomplete stack."""
+    with ObfFile(DATA / 'Test.obf') as obf:
+        stack = obf.stacks[0]
+        stack.footer.samples_written = stack.size - 1
+
+        with caplog.at_level('WARNING', logger='obffile'):
+            stack.asarray()
+
+    assert 'footer reports' in caplog.text
+    assert 'samples written' in caplog.text
+
+
+def test_short_stack_data_warning(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Test warning and zero-fill when fewer bytes can be read."""
+    filename = DATA / 'openmicroscopy.org/test-v6-uncompressed.obf'
+    with ObfFile(filename) as obf:
+        stack = obf.stacks[0]
+        original_read_into = obf._read_into
+        remaining = [stack.size * stack.dtype.itemsize // 2]
+
+        def short_read(offset: int, buffer: Any) -> int:
+            size = min(len(buffer), remaining[0])
+            count = original_read_into(offset, buffer[:size])
+            remaining[0] -= count
+            return count
+
+        monkeypatch.setattr(obf, '_read_into', short_read)
+        with caplog.at_level('WARNING', logger='obffile'):
+            data = stack.asarray()
+
+    assert 'zero-filling the remainder' in caplog.text
+    assert numpy.count_nonzero(data.reshape(-1)[data.size // 2 :]) == 0
+
+
 @pytest.mark.parametrize(
     'filename', ['Test.obf', 'openmicroscopy.org/test-v6-uncompressed.obf']
 )
-def test_writable(filename):
+def test_writable(filename: str) -> None:
     """Test stack arrays are writable when not memory-mapped."""
     with ObfFile(DATA / filename) as obf:
         data = obf.stacks[0].asarray()
@@ -543,7 +225,7 @@ def test_writable(filename):
 
 
 @pytest.mark.parametrize('asxarray', [False, True])
-def test_imread(asxarray):
+def test_imread(asxarray: Literal[False, True]) -> None:
     """Test imread function."""
     filename = DATA / 'Test.obf'
 
@@ -560,14 +242,14 @@ def test_imread(asxarray):
 
 @pytest.mark.parametrize('memmap', [False, True])
 @pytest.mark.parametrize('filetype', [str, io.BytesIO])
-def test_obf(memmap, filetype):
+def test_obf(memmap: Literal[False, True], filetype: Any) -> None:
     """Test OBF file."""
     filename = DATA / 'Test.obf'
-    file = (
+    file: Any = (
         filename if filetype is str else open(filename, 'rb')  # noqa: SIM115
     )
 
-    with ObfFile(file, mode='r+b', memmap=memmap, squeeze=True) as obf:
+    with ObfFile(file, mode='r+', memmap=memmap, squeeze=True) as obf:
         repr(obf)
         str(obf)
         if filetype is str:
@@ -605,7 +287,7 @@ def test_obf(memmap, filetype):
             str(stack)
 
         assert stacks.find('nonexistent') is None
-        assert stacks.find('nonexistent', default='x') == 'x'
+        assert stacks.find('nonexistent', default='x') == 'x'  # type: ignore[comparison-overlap]
         assert len(stacks.findall('Confocal')) == 4
         assert len(stacks.findall('nonexistent')) == 0
         with pytest.raises(KeyError):
@@ -683,11 +365,11 @@ def test_obf(memmap, filetype):
         file.close()
     else:
         with pytest.raises(ValueError):
-            obf = ObfFile(file, mode='abc')
+            obf = ObfFile(file, mode='abc')  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize('memmap', [False, True])
-def test_obf_uncompressed(memmap):
+def test_obf_uncompressed(memmap: Literal[False, True]) -> None:
     """Test OBF file v6 uncompressed."""
     filename = DATA / 'openmicroscopy.org/test-v6-uncompressed.obf'
 
@@ -788,11 +470,11 @@ def test_obf_uncompressed(memmap):
 
 
 @pytest.mark.parametrize('memmap', [False, True])
-def test_obf_v7(memmap):
+def test_obf_v7(memmap: Literal[False, True]) -> None:
     """Test OBF file v7."""
     filename = DATA / 'image.sc-65820/2x Confocal STED .obf'
 
-    with ObfFile(filename, mode='r+b', squeeze=True, memmap=memmap) as obf:
+    with ObfFile(filename, mode='r+', squeeze=True, memmap=memmap) as obf:
         repr(obf)
         str(obf)
         assert obf.filename == str(filename.name)
@@ -884,11 +566,11 @@ def test_obf_v7(memmap):
 
 
 @pytest.mark.parametrize('memmap', [False, True])
-def test_obf_lifetime(memmap):
+def test_obf_lifetime(memmap: Literal[False, True]) -> None:
     """Test OBF file with lifetime data."""
     filename = DATA / 'zenodo-17039369/IMG0005_Lifetime3.obf'
 
-    with ObfFile(filename, mode='r+b', squeeze=True, memmap=memmap) as obf:
+    with ObfFile(filename, mode='r+', squeeze=True, memmap=memmap) as obf:
         repr(obf)
         str(obf)
         assert obf.filename == str(filename.name)
@@ -981,7 +663,9 @@ def test_obf_lifetime(memmap):
 
 @pytest.mark.parametrize('memmap', [False, True])
 @pytest.mark.parametrize('squeeze', [False, True])
-def test_msr_v5(memmap, squeeze):
+def test_msr_v5(
+    memmap: Literal[False, True], squeeze: Literal[False, True]
+) -> None:
     """Test legacy MSR header, metadata, and repeated dimension labels."""
     filename = DATA / 'msr-reader/conf01.msr'
 
@@ -1019,7 +703,7 @@ def test_msr_v5(memmap, squeeze):
 
 
 @pytest.mark.parametrize('memmap', [False, True])
-def test_msr_extended_footer(memmap):
+def test_msr_extended_footer(memmap: Literal[False, True]) -> None:
     """Test variable metadata is read after extended version 7 footer."""
     filename = DATA / 'msr-reader/bad44489_field_0_sted_0.msr'
 
@@ -1056,7 +740,7 @@ def test_msr_extended_footer(memmap):
 
 
 @pytest.mark.parametrize('memmap', [False, True])
-def test_msr_mixed_dimensions(memmap):
+def test_msr_mixed_dimensions(memmap: Literal[False, True]) -> None:
     """Test MSR stacks with different spatial ranks and exact name lookup."""
     filename = DATA / 'msr-reader/mesc_yoyo2_img_001.msr'
 
@@ -1084,7 +768,7 @@ def test_msr_mixed_dimensions(memmap):
             assert data.data.sum(dtype=numpy.int64) == total
 
 
-def test_msr_unnamed_stacks():
+def test_msr_unnamed_stacks() -> None:
     """Test MSR file with several stacks sharing empty name."""
     filename = DATA / 'msr-reader/groupa_cell01.msr'
 
@@ -1113,7 +797,7 @@ def test_msr_unnamed_stacks():
 @pytest.mark.skipif(
     not hasattr(sys, '_is_gil_enabled'), reason='Python < 3.13'
 )
-def test_gil_enabled():
+def test_gil_enabled() -> None:
     """Test that GIL state is consistent with build configuration."""
     assert sys._is_gil_enabled() != sysconfig.get_config_var('Py_GIL_DISABLED')
 
@@ -1127,12 +811,12 @@ def test_gil_enabled():
         )
     ),
 )
-def test_glob(fname):
+def test_glob(fname: str) -> None:
     """Test read all OBF files."""
     if 'defective' in fname:
         pytest.xfail(reason='file is marked defective')
-    fname = DATA / fname
-    with ObfFile(fname) as obf:
+
+    with ObfFile(DATA / fname) as obf:
         str(obf)
         for stack in obf.stacks:
             str(stack)
@@ -1151,6 +835,3 @@ if __name__ == '__main__':
     argv.append('--cov=obffile')
     argv.append('--verbose')
     sys.exit(pytest.main(argv))
-
-# mypy: allow-untyped-defs
-# mypy: check-untyped-defs=False
