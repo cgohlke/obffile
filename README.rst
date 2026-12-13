@@ -11,7 +11,7 @@ from microscopy experiments.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.10.20
+:Version: 2026.12.12
 :DOI: `10.5281/zenodo.18706395 <https://doi.org/10.5281/zenodo.18706395>`_
 
 Quickstart
@@ -34,14 +34,20 @@ Requirements
 This revision was tested with the following requirements and dependencies
 (other versions may work):
 
-- `CPython <https://www.python.org>`_ 3.12.10, 3.13.16, 3.14.8, 3.15.0 64-bit
-- `Numpy <https://pypi.org/project/numpy>`_ 2.5.4
-- `Xarray <https://pypi.org/project/xarray>`_ 2026.9.0 (recommended)
+- `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.11, 3.15.3 64-bit
+- `Numpy <https://pypi.org/project/numpy>`_ 2.5.5
+- `Xarray <https://pypi.org/project/xarray>`_ 2026.12.0 (recommended)
 - `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.2 (optional)
-- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.10.15 (optional)
+- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.12.12 (optional)
 
 Revisions
 ---------
+
+2026.12.12
+
+- Log error on incomplete stack data.
+- Update shared code.
+- Improve docstrings.
 
 2026.10.20
 
@@ -88,9 +94,10 @@ add Imspector-specific data such as window layout and hardware configuration.
 The format is designed for forward and backward compatibility.
 
 This library is not feature-complete. Unsupported features currently include
-writing or modifying OBF/MSR files, non-OBF based MSR files, reading
-MSR-specific non-image data (window positions, hardware configuration),
-and compression types other than zlib.
+writing or modifying OBF/MSR files, non-OBF based MSR files (for example,
+from LaVision BioTec Imspector), reading MSR-specific non-image data
+(window positions, hardware configuration), and compression types other
+than zlib.
 
 The library has been tested with a limited number of files only.
 
