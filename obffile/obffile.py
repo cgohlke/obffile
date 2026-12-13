@@ -29,6 +29,10 @@
 # ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 # POSSIBILITY OF SUCH DAMAGE.
 
+# Any code or documentation derived from this source or its documentation,
+# including ports, translations, and reimplementations, whether produced by
+# humans or AI, MUST retain the above copyright notice and the license text.
+
 r"""Read Imspector object binary format files (OBF and MSR).
 
 Obffile is a Python library to read image and metadata from
@@ -38,7 +42,7 @@ from microscopy experiments.
 
 :Author: `Christoph Gohlke <https://www.cgohlke.com>`_
 :License: BSD-3-Clause
-:Version: 2026.10.20
+:Version: 2026.12.12
 :DOI: `10.5281/zenodo.18706395 <https://doi.org/10.5281/zenodo.18706395>`_
 
 Quickstart
@@ -61,14 +65,20 @@ Requirements
 This revision was tested with the following requirements and dependencies
 (other versions may work):
 
-- `CPython <https://www.python.org>`_ 3.12.10, 3.13.16, 3.14.8, 3.15.0 64-bit
-- `Numpy <https://pypi.org/project/numpy>`_ 2.5.4
-- `Xarray <https://pypi.org/project/xarray>`_ 2026.9.0 (recommended)
+- `CPython <https://www.python.org>`_ 3.12.10, 3.13.17, 3.14.11, 3.15.3 64-bit
+- `Numpy <https://pypi.org/project/numpy>`_ 2.5.5
+- `Xarray <https://pypi.org/project/xarray>`_ 2026.12.0 (recommended)
 - `Matplotlib <https://pypi.org/project/matplotlib/>`_ 3.11.2 (optional)
-- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.10.15 (optional)
+- `Tifffile <https://pypi.org/project/tifffile/>`_ 2026.12.12 (optional)
 
 Revisions
 ---------
+
+2026.12.12
+
+- Log error on incomplete stack data.
+- Update shared code.
+- Improve docstrings.
 
 2026.10.20
 
@@ -115,9 +125,10 @@ add Imspector-specific data such as window layout and hardware configuration.
 The format is designed for forward and backward compatibility.
 
 This library is not feature-complete. Unsupported features currently include
-writing or modifying OBF/MSR files, non-OBF based MSR files, reading
-MSR-specific non-image data (window positions, hardware configuration),
-and compression types other than zlib.
+writing or modifying OBF/MSR files, non-OBF based MSR files (for example,
+from LaVision BioTec Imspector), reading MSR-specific non-image data
+(window positions, hardware configuration), and compression types other
+than zlib.
 
 The library has been tested with a limited number of files only.
 
@@ -162,7 +173,7 @@ View the image stack and metadata in an OBF file from the console::
 
 from __future__ import annotations
 
-__version__ = '2026.10.20'
+__version__ = '2026.12.12'
 
 __all__ = [
     'FILE_EXTENSIONS',
@@ -239,7 +250,7 @@ def imread(
     squeeze: bool = True,
     asxarray: bool = False,
 ) -> NDArray[Any] | DataArray:
-    """Return image stack from Object Binary Format file.
+    """Return image stack from OBF file as array.
 
     Dimensions are returned in order stored in file.
 
@@ -255,11 +266,10 @@ def imread(
         squeeze:
             Remove dimensions of length one from stacks.
         asxarray:
-            Return image data as xarray.DataArray instead of numpy.ndarray.
+            Return image as xarray DataArray instead of NumPy array.
 
     Returns:
-        :
-            Image stack data as numpy array or xarray DataArray.
+        Image stack data.
 
     """
     with ObfFile(file, squeeze=squeeze, memmap=memmap) as obf:
@@ -274,17 +284,28 @@ class ObfFileError(ValueError):
 class BinaryFile:
     """Binary file.
 
+    :Version: 2026.12.4
+
     Parameters:
         file:
-            File name or seekable binary stream.
+            File name, seekable binary stream, fsspec OpenFile, or mmap.
         mode:
             File open mode if ``file`` is a file name.
-            If not specified, defaults to ``'r'``. Files are always opened
-            in binary mode.
+            By default, open file for reading.
+            Files are always opened in binary mode.
+            Ignored for streams and other file objects.
         memmap:
             Map file into memory.
             Ignored if memory mapping is not available or if the stream does
             not support it.
+            ``mmap.mmap`` objects are always accessed directly.
+
+    Raises:
+        TypeError:
+            File is a text stream, or an unsupported type.
+        ValueError:
+            Invalid file name, extension, mode, or stream.
+            File stream is not seekable.
 
     Notes:
         Memory mapping can improve random-access read performance on large
@@ -292,12 +313,11 @@ class BinaryFile:
         overhead and data copying.
         For sequential one-pass reads, regular buffered I/O may be faster.
 
-    Raises:
-        TypeError:
-            File is a text stream, or an unsupported type.
-        ValueError:
-            Invalid file name, extension, or stream.
-            File stream is not seekable.
+        File access is not thread-safe unless the file is memory-mapped
+        or ``set_lock(True)`` was called.
+
+        This class is shared (inlined) among many modules, for example,
+        czifile, liffile, sdtfile, oirfile, obffile, ptufile, and fbdfile.
 
     """
 
@@ -314,7 +334,7 @@ class BinaryFile:
 
     def __init__(
         self,
-        file: str | os.PathLike[str] | IO[bytes],
+        file: str | os.PathLike[str] | IO[bytes] | mmap.mmap,
         /,
         *,
         mode: Literal['r', 'r+'] | None = None,
@@ -330,7 +350,7 @@ class BinaryFile:
         self._memmap = bool(memmap)
         self._lock = contextlib.nullcontext()
 
-        if isinstance(file, (str, os.PathLike)):
+        if isinstance(file, str | os.PathLike):
             ext = os.path.splitext(file)[-1].lower()
             if self._ext and ext not in self._ext:
                 msg = f'invalid file extension: {ext!r} not in {self._ext!r}'
@@ -356,58 +376,85 @@ class BinaryFile:
                 )
                 raise TypeError(msg)
 
-            self._fh = file
-            try:
-                self._fh.tell()
-            except Exception as exc:
+            self._fh = file  # type: ignore[assignment]
+            if not self._is_seekable(self._fh):
                 msg = f'{file=!r} is not seekable'
-                raise ValueError(msg) from exc
-            if hasattr(file, 'path'):
-                self._path = os.path.abspath(file.path)
-            elif hasattr(file, 'name'):
-                self._path = os.path.abspath(file.name)
+                raise ValueError(msg)
+            self._path = self._file_path(file)
 
         elif hasattr(file, 'open'):
             # fsspec OpenFile
             self._fh = file.open()
             self._close = True
-            try:
-                self._fh.tell()
-            except Exception as exc:
+            fh: object = self._fh
+            if isinstance(fh, io.TextIOBase):
+                with contextlib.suppress(Exception):
+                    fh.close()
+                msg = f'{file=!r} is not open in binary mode'
+                raise TypeError(msg)
+            if not self._is_seekable(self._fh):
                 with contextlib.suppress(Exception):
                     self._fh.close()
                 msg = f'{file=!r} is not seekable'
-                raise ValueError(msg) from exc
-            if hasattr(file, 'path'):
-                self._path = os.path.abspath(file.path)
+                raise ValueError(msg)
+            self._path = self._file_path(file)
 
         else:
             msg = f'cannot handle {type(file)=}'
             raise TypeError(msg)
 
-        if hasattr(file, 'name') and file.name:
-            self._name = os.path.basename(file.name)
+        name = getattr(file, 'name', None)
+        if isinstance(name, str | os.PathLike) and os.fspath(name):
+            self._name = os.path.basename(name)
         elif self._path:
             self._name = os.path.basename(self._path)
         else:
             self._name = type(file).__name__
 
-        if memmap:
-            _fh: Any = self._fh
-            if isinstance(_fh, mmap.mmap):
-                self._mm = _fh
+        _fh: Any = self._fh
+        if isinstance(_fh, mmap.mmap):
+            # mmap objects lack readinto and writable
+            self._mm = _fh
+            self._mv = memoryview(self._mm)
+        elif memmap:
+            try:
+                access = (
+                    mmap.ACCESS_WRITE
+                    if self._fh.writable()
+                    else mmap.ACCESS_READ
+                )
+                self._mm = mmap.mmap(self._fh.fileno(), 0, access=access)
                 self._mv = memoryview(self._mm)
-            else:
-                try:
-                    access = (
-                        mmap.ACCESS_WRITE
-                        if self._fh.writable()
-                        else mmap.ACCESS_READ
-                    )
-                    self._mm = mmap.mmap(self._fh.fileno(), 0, access=access)
-                    self._mv = memoryview(self._mm)
-                except OSError:
-                    pass
+            except (OSError, ValueError, AttributeError):
+                # empty file or stream without file descriptor
+                pass
+
+    @staticmethod
+    def _is_seekable(fh: Any, /) -> bool:
+        """Return whether file handle supports random access."""
+        try:
+            fh.tell()
+            # e.g. fsspec HTTPStreamFile for servers without range requests
+            seekable = getattr(fh, 'seekable', None)
+            return seekable is None or bool(seekable())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _file_path(file: Any, /) -> str:
+        """Return path of file object, absolute if on local file system."""
+        path = getattr(file, 'path', None)
+        if isinstance(path, str) and path:
+            protocol = getattr(getattr(file, 'fs', None), 'protocol', 'file')
+            if isinstance(protocol, str):
+                protocol = (protocol,)
+            if 'file' in protocol or 'local' in protocol:
+                return os.path.abspath(path)
+            return path
+        name = getattr(file, 'name', None)
+        if isinstance(name, str | os.PathLike) and os.fspath(name):
+            return os.path.abspath(name)
+        return ''
 
     @property
     def filehandle(self) -> IO[bytes]:
@@ -426,7 +473,7 @@ class BinaryFile:
 
     @property
     def dirname(self) -> str:
-        """Directory containing file, or empty string if no path available."""
+        """Directory of file, or empty string if no path is available."""
         return os.path.dirname(self._path)
 
     @property
@@ -440,7 +487,7 @@ class BinaryFile:
 
     @property
     def attrs(self) -> dict[str, Any]:
-        """Selected metadata as dict."""
+        """Selected metadata."""
         return {'name': self.name, 'filepath': self.filepath}
 
     @property
@@ -453,8 +500,9 @@ class BinaryFile:
 
         Parameters:
             enabled:
-                If true, use a threading.RLock, else a no-op lock.
+                If ``True``, use ``threading.RLock``, else use no-op lock.
                 Has no effect when memory-mapped I/O is active.
+                Do not call while other threads access the file.
 
         """
         if self._mm is not None:
@@ -467,17 +515,29 @@ class BinaryFile:
         """Write bytes to file at given offset.
 
         Parameters:
-            offset: Byte offset from start of file.
-            data: Data to write.
+            offset:
+                Byte offset from start of file.
+            data:
+                Data to write.
 
         """
-        if self._mm is not None and self.writable:
-            # writable mmap: direct slice write, no cursor movement
-            self._mm[offset : offset + len(data)] = data
+        mv = self._mv
+        if mv is not None and not mv.readonly:
+            # slicing would silently write at negative or clipped offsets
+            end = offset + len(data)
+            if offset < 0 or end > len(mv):
+                msg = (
+                    f'cannot write {len(data)} bytes at {offset=} past end '
+                    f'of memory-mapped file of size {len(mv)}'
+                )
+                raise ValueError(msg)
+            mv[offset:end] = data
         else:
+            # regular streams reject negative offsets
             with self._lock:
                 self._fh.seek(offset)
                 self._fh.write(data)
+            self.__dict__.pop('filesize', None)
 
     def _read_at(self, offset: int, size: int, /) -> bytes | memoryview:
         """Read bytes from file at given offset.
@@ -487,13 +547,24 @@ class BinaryFile:
         the memory map (and associated file resources/lock) alive.
 
         Parameters:
-            offset: Byte offset from start of file.
-            size: Number of bytes to read.
+            offset:
+                Byte offset from start of file.
+            size:
+                Number of bytes to read. If ``-1``, read to end of file.
 
         """
+        # hot path for small reads; regular streams reject bad arguments
         mv = self._mv
         if mv is not None:
+            if offset < 0 or size < 0:
+                # slicing would silently misread; size=-1 reads to end
+                if offset < 0 or size < -1:
+                    msg = f'{offset=} < 0 or {size=} < -1'
+                    raise ValueError(msg)
+                return mv[offset:]
             return mv[offset : offset + size]
+        # do not allocate more than available for corrupted sizes
+        # size = min(size, max(0, self.filesize - offset))
         fh = self._fh
         with self._lock:
             fh.seek(offset)
@@ -503,16 +574,25 @@ class BinaryFile:
         """Read bytes from file at given offset into existing buffer.
 
         Parameters:
-            offset: Byte offset from start of file.
-            buffer: Flat, writable uint8 numpy array to read into.
+            offset:
+                Byte offset from start of file.
+            buffer:
+                Flat, writable NumPy array.
 
         Returns:
             Number of bytes read.
 
         """
+        # hot path for bulk reads shared by many modules: keep it minimal.
+        # Buffered streams fill the buffer in one readinto call until EOF;
+        # do not add short-read loops or typed-buffer handling here.
         nbytes = len(buffer)
         mv = self._mv
         if mv is not None:
+            if offset < 0:
+                # slicing would silently index from the end of the map
+                msg = f'{offset=} < 0'
+                raise ValueError(msg)
             n = min(nbytes, max(0, len(mv) - offset))
             buffer[:n] = numpy.frombuffer(mv[offset : offset + n], numpy.uint8)
             return n
@@ -522,7 +602,8 @@ class BinaryFile:
             fh.seek(offset)
             try:
                 return fh.readinto(buffer)  # type: ignore[attr-defined, no-any-return]
-            except (AttributeError, OSError):
+            except (AttributeError, io.UnsupportedOperation):
+                # stream without readinto; do not swallow real I/O errors
                 data = fh.read(nbytes)
                 buffer[: len(data)] = numpy.frombuffer(data, numpy.uint8)
                 return len(data)
@@ -537,11 +618,12 @@ class BinaryFile:
         writable: bool = False,
         truncate: bool | None = False,
     ) -> NDArray[Any]:
-        """Read numpy array from file at given offset.
+        """Read NumPy array from file at given offset.
 
         For memory-mapped files, returned data are exposed directly as a
-        NumPy array view of the mapping (zero copy). Keeping that array alive
-        may keep the memory map (and associated file resources/lock) alive.
+        NumPy array view of the mapping (zero copy).
+        Keeping that array alive may keep the memory map (and associated file
+        resources/lock) alive.
 
         Parameters:
             offset:
@@ -551,49 +633,58 @@ class BinaryFile:
             dtype:
                 Array element type.
             copy:
-                If true, always return a detached copy in main memory.
+                Always return detached copy in main memory.
                 For memory-mapped files, bypass the direct-view fast path.
             writable:
                 By default, return read-only array from memory-mapped file.
                 Prevents accidental modification of underlying writable file.
+                Arrays from read-only memory maps are always read-only.
                 Has no effect for non-memory-mapped files (always writable).
             truncate:
                 Allow partial reads of array.
-                If None, log error on partial read.
+                If ``None``, log error on partial read.
+                If ``False``, raise ValueError on partial read.
 
         """
         dtype = numpy.dtype(dtype)
         itemsize = dtype.itemsize
-        if offset < 0:
-            msg = f'{offset=} < 0'
-            raise ValueError(msg)
-        if count < -1:
-            msg = f'{count=} < -1'
-            raise ValueError(msg)
 
         mv = self._mv
         if mv is not None:
+            if offset < 0 or count < -1:
+                # slicing would silently misread, regular streams raise
+                msg = f'{offset=} < 0 or {count=} < -1'
+                raise ValueError(msg)
             if count == -1:
                 count = max(0, (len(mv) - offset) // itemsize)
             nbytes = count * itemsize
             size = min(nbytes, max(0, len(mv) - offset))
             n = size - size % itemsize
-            array = numpy.frombuffer(
-                mv[offset : offset + n],
-                dtype,
-            )
             if copy:
-                array = array.copy()
-            elif not writable and array.flags.writeable:
-                array.flags.writeable = False
+                # ndarray.copy is slow for structured dtypes
+                array = numpy.frombuffer(
+                    bytearray(mv[offset : offset + n]), dtype
+                )
+            else:
+                array = numpy.frombuffer(mv[offset : offset + n], dtype)
+                if not writable and array.flags.writeable:
+                    array.flags.writeable = False
         elif count > -1:
+            # read directly, routing through _read_into adds per-call overhead
             fh = self._fh
             nbytes = count * itemsize
+            # do not allocate more than available for corrupted sizes
+            # available = max(0, (self.filesize - offset) // itemsize)
+            # array = numpy.empty(min(count, available), dtype)
             array = numpy.empty(count, dtype)
             with self._lock:
                 fh.seek(offset)
-                n = fh.readinto(array.data)  # type: ignore[attr-defined]
+                # array.data builds slow temporary format for structured dtypes
+                n = fh.readinto(array)  # type: ignore[attr-defined]
         else:
+            if count < -1:
+                msg = f'{count=} < -1'
+                raise ValueError(msg)
             fh = self._fh
             with self._lock:
                 fh.seek(0, os.SEEK_END)
@@ -602,7 +693,7 @@ class BinaryFile:
                 nbytes = count * itemsize
                 array = numpy.empty(count, dtype)
                 fh.seek(offset)
-                n = fh.readinto(array.data)  # type: ignore[attr-defined]
+                n = fh.readinto(array)  # type: ignore[attr-defined]
 
         if n != nbytes:
             array = array[: n // itemsize]
@@ -620,10 +711,12 @@ class BinaryFile:
         if self._mm is not None:
             return len(self._mm)
         fh = self._fh
-        try:
-            return os.fstat(fh.fileno()).st_size
-        except (AttributeError, io.UnsupportedOperation, OSError):
-            pass
+        if not fh.writable():
+            # fstat does not see unflushed writes
+            try:
+                return os.fstat(fh.fileno()).st_size
+            except (AttributeError, io.UnsupportedOperation, OSError):
+                pass
         with self._lock:
             pos = fh.tell()
             fh.seek(0, os.SEEK_END)
@@ -634,6 +727,8 @@ class BinaryFile:
     @property
     def writable(self) -> bool:
         """File is open for writing."""
+        if self._mv is not None:
+            return not self._mv.readonly
         return self._fh.writable()
 
     @property
@@ -668,6 +763,7 @@ class BinaryFile:
     ) -> None:
         self.close()
 
+    @override
     def __repr__(self) -> str:
         return f'<{self.__class__.__name__} {self._name!r}>'
 
@@ -676,18 +772,20 @@ class BinaryFile:
 class ObfFile(BinaryFile):
     """Object Binary Format file.
 
-    ``ObfFile`` instances are not thread-safe. All attributes are read-only.
+    ObfFile instances are not thread-safe. Attributes are read-only unless
+    the corresponding property defines a setter.
 
-    ``ObfFile`` instances must be closed with :py:meth:`ObfFile.close`,
-    which is automatically called when using the 'with' context manager.
+    ObfFile instances must be closed with :py:meth:`ObfFile.close`,
+    which is automatically called when using the ``with`` statement.
 
     Parameters:
         file:
             Name of Object Binary Format file or seekable binary stream.
         mode:
             File open mode if ``file`` is a file name.
-            If not specified, defaults to ``'r'``. Files are always opened
-            in binary mode.
+            By default, open file for reading.
+            Files are always opened in binary mode.
+            Ignored for streams and other file objects.
         memmap:
             Map file into memory.
             Ignored if memory mapping is not available or if the stream does
@@ -696,7 +794,8 @@ class ObfFile(BinaryFile):
             Remove dimensions of length one from stacks.
 
     Raises:
-        ObfFileError: File is not in Object Binary Format or is corrupted.
+        ObfFileError:
+            File is not an OBF file or is corrupted.
 
     """
 
@@ -724,7 +823,8 @@ class ObfFile(BinaryFile):
             raise
         except Exception as exc:
             self.close()
-            raise ObfFileError('invalid Imspector image file') from exc
+            msg = 'invalid Imspector image file'
+            raise ObfFileError(msg) from exc
 
     @cached_property
     def stacks(self) -> ObfStackSequence:
@@ -735,6 +835,7 @@ class ObfFile(BinaryFile):
     def __enter__(self) -> Self:
         return self
 
+    @override
     def __str__(self) -> str:
         return indent(
             repr(self),
@@ -754,6 +855,7 @@ class ObfStack:
     """Parsed stack footer."""
 
     _parent: ObfFile
+    _dtype: numpy.dtype[Any]
 
     def __init__(self, parent: ObfFile, /) -> None:
         self._parent = parent
@@ -787,16 +889,16 @@ class ObfStack:
             0x00010000: numpy.bool_,
         }.get(dtype_flags)
         if dtype is None:
-            raise ObfFileError(f'unknown OMAS_DT flags {dtype_flags:#010x}')
+            msg = f'unknown OMAS_DT flags {dtype_flags:#010x}'
+            raise ObfFileError(msg)
         if is_complex:
             if dtype == numpy.float32:
                 dtype = numpy.complex64
             elif dtype == numpy.float64:
                 dtype = numpy.complex128
             else:
-                raise ObfFileError(
-                    'complex flag is only valid for float32 and float64'
-                )
+                msg = 'complex flag is only valid for float32 and float64'
+                raise ObfFileError(msg)
         self._dtype = numpy.dtype(dtype)
 
     @property
@@ -806,14 +908,13 @@ class ObfStack:
 
     @property
     def dtype(self) -> numpy.dtype[Any]:
-        """NumPy data type of image stack."""
+        """Data type of image stack."""
         return self._dtype
 
     @cached_property
     def sizes(self) -> dict[str, int]:
         """Ordered mapping of dimension name to length."""
-        # Dimension names are read from footer labels. If a label is empty,
-        # it is replaced with a default name from 'XYZCT' or a numeric index.
+        # empty footer labels default to a letter from 'XYZCT' or the index
         # TODO: get dimension order from OME metadata DimensionOrder?
         hdr = self.header
         raw_shape = list(hdr.res)  # len == rank, stored as [d0, d1, ..., dN]
@@ -910,7 +1011,7 @@ class ObfStack:
 
     @cached_property
     def attrs(self) -> dict[str, Any]:
-        """Image stack metadata as dict."""
+        """Selected metadata."""
         attrs: dict[str, Any] = {
             'description': self.header.description,
         }
@@ -924,6 +1025,11 @@ class ObfStack:
                 for s, size in zip(si_dims, list(hdr.res)[::-1], strict=True)
                 if not (self._parent._squeeze and size == 1)
             )
+        if self.footer.col_labels:
+            attrs['col_labels'] = {
+                axis: tuple(labels)
+                for axis, labels in self.footer.col_labels.items()
+            }
         if self.footer.metadata:
             attrs['metadata'] = self.footer.metadata
         if self.footer.tag_dictionary:
@@ -931,20 +1037,33 @@ class ObfStack:
         return attrs
 
     def asarray(self) -> NDArray[Any]:
-        """Return image stack data as NumPy array."""
+        """Return stack data as NumPy array."""
         hdr = self.header
         ftr = self.footer
 
         num_chunks = ftr.num_chunk_positions or 0
 
         if hdr.compression_type not in {0, 1}:
-            raise ObfFileError(
-                f'unsupported compression type {hdr.compression_type}'
-            )
+            msg = f'unsupported compression type {hdr.compression_type}'
+            raise ObfFileError(msg)
 
         parent = self._parent
         itemsize = self._dtype.itemsize
         nbytes = self.size * itemsize
+        incomplete = (
+            ftr.samples_written is not None
+            and 0 < ftr.samples_written < self.size
+        )
+        if incomplete:
+            logger().error(
+                (
+                    'stack %r is incomplete: '
+                    'footer reports %d of %d samples written'
+                ),
+                self.name,
+                ftr.samples_written,
+                self.size,
+            )
 
         fragments: list[tuple[int, int]]
         if num_chunks == 0:
@@ -1025,12 +1144,20 @@ class ObfStack:
 
         # zero trailing partial element and missing (partially written) data
         pos -= pos % itemsize
+        if pos < nbytes and not incomplete:
+            logger().error(
+                'stack %r is incomplete: read %d of %d samples; '
+                'zero-filling the remainder',
+                self.name,
+                pos // itemsize,
+                self.size,
+            )
         buffer[pos:] = 0
 
         return buffer.view(self._dtype).reshape(self.shape)
 
     def asxarray(self) -> DataArray:
-        """Return image stack as xarray DataArray."""
+        """Return stack data and selected metadata as xarray DataArray."""
         from xarray import DataArray
 
         return DataArray(
@@ -1041,6 +1168,7 @@ class ObfStack:
             attrs=self.attrs,
         )
 
+    @override
     def __str__(self) -> str:
         return indent(
             repr(self)[1:-1],
@@ -1048,6 +1176,7 @@ class ObfStack:
             self.footer,
         )
 
+    @override
     def __repr__(self) -> str:
         dims = ', '.join(f'{k}: {v}' for k, v in self.sizes.items())
         return f'<ObfStack {self.name!r} ({dims}) {self._dtype}>'
@@ -1070,7 +1199,8 @@ class ObfStackSequence(Sequence[ObfStack]):
         next_pos = parent.header.first_stack_pos
         while next_pos != 0:
             if next_pos in visited:
-                raise ObfFileError(f'cyclic stack link at {next_pos}')
+                msg = f'cyclic stack link at {next_pos}'
+                raise ObfFileError(msg)
             visited.add(next_pos)
             parent._fh.seek(next_pos)
             stack = ObfStack(parent)
@@ -1090,7 +1220,7 @@ class ObfStackSequence(Sequence[ObfStack]):
 
         Parameters:
             key:
-                Regular expression pattern to match ObfStack name.
+                Regular expression pattern to match stack name.
             flags:
                 Regular expression flags.
             default:
@@ -1115,7 +1245,7 @@ class ObfStackSequence(Sequence[ObfStack]):
 
         Parameters:
             key:
-                Regular expression pattern to match ObfStack name.
+                Regular expression pattern to match stack name.
             flags:
                 Regular expression flags.
 
@@ -1137,12 +1267,14 @@ class ObfStackSequence(Sequence[ObfStack]):
         """Return stack at index or first stack with name matching pattern.
 
         Raises:
-            IndexError: if integer index out of range.
-            KeyError: if no stack with matching name pattern found.
+            IndexError:
+                Integer index is out of range.
+            KeyError:
+                No stack with matching name pattern was found.
 
         """
-        if isinstance(key, int):
-            index = key
+        if isinstance(key, int | numpy.integer):
+            index = int(key)
             try:
                 return self._stacks[index]
             except IndexError:
@@ -1166,9 +1298,11 @@ class ObfStackSequence(Sequence[ObfStack]):
     def __iter__(self) -> Iterator[ObfStack]:
         return iter(self._stacks)
 
+    @override
     def __repr__(self) -> str:
         return f'<{self.__class__.__name__} len={len(self._stacks)}>'
 
+    @override
     def __str__(self) -> str:
         return indent(repr(self)[1:-1], *self._stacks)
 
@@ -1189,21 +1323,29 @@ class ObfFileHeader:
     """File offset of first stack header."""
 
     meta_data_position: int | None
-    """File offset of file-level tag dictionary, or ``None``."""
+    """File offset of file-level tag dictionary, if any."""
 
     metadata: dict[str, str]
     """File-level tag dictionary (for example, ``'ome_xml'``)."""
 
+    @override
     def __str__(self) -> str:
         return dataclass_str(self)
 
     @classmethod
     def fromfile(cls, fh: IO[bytes]) -> Self:
         """Read and validate OBF file header from open file."""
+        start = fh.tell()
         raw = fh.read(cls._FMT.size)
-        magic, fmt_ver, first_stack_pos, descr_len = cls._FMT.unpack(raw)
-        if magic != b'OMAS_BF\n\xff\xff':
-            raise ObfFileError(f'invalid file magic: {magic!r}')
+        if raw[:10] != b'OMAS_BF\n\xff\xff':
+            fh.seek(start)
+            head = fh.read(64)
+            if b'CDataStack' in head or b'CProperty' in head:
+                msg = 'LaVision BioTec Imspector MSR files are not supported'
+                raise ObfFileError(msg)
+            msg = f'invalid file magic: {raw[:10]!r}'
+            raise ObfFileError(msg)
+        _, fmt_ver, first_stack_pos, descr_len = cls._FMT.unpack(raw)
         description = read_strn(fh, descr_len)
         meta_data_position: int | None = None
         metadata: dict[str, str] = {}
@@ -1267,6 +1409,7 @@ class ObfStackHeader:
     next_stack_pos: int
     """File offset of next stack header, or 0 if last stack."""
 
+    @override
     def __str__(self) -> str:
         return dataclass_str(self)
 
@@ -1277,9 +1420,8 @@ class ObfStackHeader:
         vals = cls._FMT.unpack(fh.read(cls._FMT.size))
         magic = vals[0]
         if magic != b'OMAS_BF_STACK\n\xff\xff':
-            raise ObfFileError(
-                f'invalid stack magic at offset {position}: {magic!r}'
-            )
+            msg = f'invalid stack magic at offset {position}: {magic!r}'
+            raise ObfFileError(msg)
         fmt_ver = int(vals[1])
         rank = int(vals[2])
         res = tuple(int(v) for v in vals[3:18])
@@ -1386,8 +1528,9 @@ class ObfStackFooter:
     """Stack-level tag dictionary."""
 
     chunk_positions: list[tuple[int, int]] = field(default_factory=list)
-    """Interleaved-chunk entries as (logical_offset, file_offset) pairs."""
+    """Interleaved-chunk entries as ``(logical_offset, file_offset)`` pairs."""
 
+    @override
     def __str__(self) -> str:
         return dataclass_str(self)
 
@@ -1473,7 +1616,8 @@ class ObfStackFooter:
                 size = int(self.num_flush_points) * 8
                 data = fh.read(size)
                 if len(data) != size:
-                    raise ObfFileError('truncated flush positions')
+                    msg = 'truncated flush positions'
+                    raise ObfFileError(msg)
                 self.flush_positions = [
                     v for (v,) in struct.iter_unpack('<Q', data)
                 ]
@@ -1489,7 +1633,8 @@ class ObfStackFooter:
                 size = int(num_chunks) * 16
                 data = fh.read(size)
                 if len(data) != size:
-                    raise ObfFileError('truncated chunk positions')
+                    msg = 'truncated chunk positions'
+                    raise ObfFileError(msg)
                 self.chunk_positions = list(struct.iter_unpack('<2Q', data))
 
         return self
@@ -1515,6 +1660,7 @@ class ObfSiUnit:
     steradian: tuple[int, int]
     scale_factor: float
 
+    @override
     def __str__(self) -> str:
         names = ('m', 'kg', 's', 'A', 'K', 'mol', 'cd', 'rad', 'sr')
         values = (
@@ -1543,7 +1689,7 @@ class ObfSiUnit:
 
     @classmethod
     def fromfile(cls, fh: IO[bytes]) -> ObfSiUnit:
-        """Read one SI unit record from *fh*."""
+        """Read one SI unit record from open file."""
         values = cls._FMT.unpack(fh.read(cls._FMT.size))
         fracs = [
             (int(values[i * 2]), int(values[i * 2 + 1])) for i in range(9)
@@ -1570,7 +1716,12 @@ FILE_EXTENSIONS = {
 
 
 def logger() -> logging.Logger:
-    """Return module logger."""
+    """Return logger for obffile module.
+
+    Returns:
+        Logger named ``'obffile'``.
+
+    """
     return logging.getLogger('obffile')
 
 
@@ -1650,10 +1801,10 @@ def snipstr(
             Maximum length of returned string.
         snipat:
             Approximate position at which to split long strings.
-            The default is 0.5.
+            Defaults to ``0.5``.
         ellipsis:
             Characters to insert between splits of long strings.
-            The default is '\u2026'.
+            Defaults to ``'\u2026'``.
 
     Examples:
         >>> snipstr('abcdefghijklmnop', 8, ellipsis='...')
@@ -1718,11 +1869,19 @@ def askopenfilename(**kwargs: Any) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Command line usage main function.
+    """Run command line interface.
 
     Preview image and metadata in specified files or all files in directory.
 
     ``python -m obffile file_or_directory``
+
+    Parameters:
+        argv:
+            Command line arguments including program name.
+            By default, use ``sys.argv``.
+
+    Returns:
+        Exit status code, ``0`` for success.
 
     """
     from glob import glob
